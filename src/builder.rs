@@ -10,6 +10,7 @@ use crate::{Socks5Proxy, TrustedPeer};
 
 const MIN_PEERS: u8 = 1;
 const MAX_PEERS: u8 = 15;
+const MIN_SYNC_INCREMENT: u32 = 2_000;
 
 /// Build a [`Node`] in an additive way.
 ///
@@ -132,6 +133,24 @@ impl Builder {
     /// [`Requester::rescan_from`](crate::Requester::rescan_from) resumes normal filter syncing.
     pub fn headers_only_sync(mut self) -> Self {
         self.config.headers_only_sync = true;
+        self
+    }
+
+    /// Download the chain in increments of at least `blocks` headers, pausing after the compact
+    /// block filters for each increment have been emitted. The node signals the pause with
+    /// [`Event::SyncProgressed`](crate::Event::SyncProgressed) and resumes when
+    /// [`Requester::continue_sync`](crate::Requester::continue_sync) is called, discarding
+    /// headers it no longer needs before downloading the next increment. The node retains the
+    /// previous increment plus one difficulty epoch of headers, bounding the memory held by the
+    /// header chain on long syncs.
+    ///
+    /// Headers arrive in messages of up to 2,000, so `blocks` is clamped to a minimum of 2,000
+    /// and an increment may exceed `blocks` by up to one message. Once the node reaches the
+    /// chain tip, syncing proceeds as usual.
+    ///
+    /// Ignored when combined with [`Self::headers_only_sync`].
+    pub fn incremental_sync(mut self, blocks: u32) -> Self {
+        self.config.incremental_sync = Some(blocks.max(MIN_SYNC_INCREMENT));
         self
     }
 

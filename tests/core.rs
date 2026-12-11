@@ -6,6 +6,7 @@ use std::{
 use bip157::{
     chain::{BlockHeaderChanges, ChainState},
     client::{Client, EventReceiver},
+    error::FetchBlockError,
     node::Node,
     BlockHash, Event, GossipMonitorRequestBuilder, Info, Package, ServiceFlags, Snapshot,
     Transaction, TrustedPeer, Warning,
@@ -1047,6 +1048,75 @@ async fn headers_only_sync_then_rescan() {
         filters_after, 12,
         "rescan should deliver filters for the synced chain"
     );
+    requester.shutdown().unwrap();
+    rpc.stop().unwrap();
+}
+
+#[tokio::test]
+#[ignore = "local test only due to long runtime"]
+async fn incremental_sync() {
+    setup_debug_output();
+    let (bitcoind, socket_addr) = start_bitcoind(true).unwrap();
+    let rpc = &bitcoind.client;
+    let miner = rpc.new_address().unwrap();
+    for _ in 0..13 {
+        mine_blocks(rpc, &miner, 500, 0).await;
+    }
+    let best = best_hash(rpc);
+    while rpc.get_block_filter(best).is_err() {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    let early_block = rpc.get_block_hash(500).unwrap().block_hash().unwrap();
+    let host = (IpAddr::V4(*socket_addr.ip()), socket_addr.port());
+    let builder = bip157::builder::Builder::new(bitcoin::Network::Regtest)
+        .chain_state(ChainState::Snapshot(Snapshot::genesis(
+            bitcoin::Network::Regtest,
+        )))
+        .add_peer(host)
+        .add_peer(host)
+        .required_peers(2)
+        .incremental_sync(2_000);
+    let (node, client) = builder.build();
+    tokio::task::spawn(async move { node.run().await });
+    let Client {
+        requester,
+        info_rx,
+        warn_rx,
+        event_rx: mut channel,
+    } = client;
+    tokio::task::spawn(async move { print_logs(info_rx, warn_rx).await });
+    let mut filters = 0u32;
+    let mut progressed = Vec::new();
+    tokio::time::timeout(Duration::from_secs(300), async {
+        loop {
+            match channel.recv().await {
+                Some(Event::IndexedFilter(_)) => filters += 1,
+                Some(Event::SyncProgressed(update)) => {
+                    assert_eq!(filters, update.tip().height() + 1);
+                    progressed.push(update.tip().height());
+                    let block = requester.get_block(early_block).await.unwrap();
+                    assert_eq!(block.height, 500);
+                    requester.continue_sync().unwrap();
+                }
+                Some(Event::FiltersSynced(update)) => {
+                    assert_eq!(update.tip().block_hash(), best);
+                    break;
+                }
+                Some(_) => {}
+                None => panic!("node stopped before syncing"),
+            }
+        }
+    })
+    .await
+    .expect("incremental sync timed out");
+    assert_eq!(progressed, vec![2_000, 4_000, 6_000]);
+    assert_eq!(filters, 6_501);
+    assert!(requester.get_header(1_983).await.unwrap().is_none());
+    assert!(requester.get_header(1_984).await.unwrap().is_some());
+    assert!(matches!(
+        requester.get_block(early_block).await,
+        Err(FetchBlockError::UnknownHash)
+    ));
     requester.shutdown().unwrap();
     rpc.stop().unwrap();
 }

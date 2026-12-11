@@ -55,6 +55,13 @@ enum FilterDownloads {
     Paused,
 }
 
+#[derive(Debug)]
+struct IncrementalSync {
+    increment: u32,
+    target_height: u32,
+    continue_requested: bool,
+}
+
 /// A compact block filter node. Nodes download Bitcoin block headers, block filters, and blocks to send relevant events to a client.
 #[derive(Debug)]
 pub struct Node {
@@ -68,6 +75,7 @@ pub struct Node {
     peer_thread_rx: Receiver<PeerThreadMessage>,
     headers_only_sync: bool,
     filter_downloads: FilterDownloads,
+    incremental: Option<IncrementalSync>,
 }
 
 impl Node {
@@ -83,6 +91,7 @@ impl Node {
             block_type,
             headers_only_sync,
             max_event_queue_size,
+            incremental_sync,
         } = config;
         // Set up a communication channel between the node and client
         let (info_tx, info_rx) = mpsc::channel::<Info>(32);
@@ -121,6 +130,13 @@ impl Node {
             required_peers,
             filter_type,
         );
+        let incremental = incremental_sync
+            .filter(|_| !headers_only_sync)
+            .map(|increment| IncrementalSync {
+                increment,
+                target_height: chain.header_chain.height() + increment,
+                continue_requested: false,
+            });
         (
             Self {
                 state,
@@ -133,6 +149,7 @@ impl Node {
                 peer_thread_rx,
                 headers_only_sync,
                 filter_downloads: Default::default(),
+                incremental,
             },
             client,
         )
@@ -168,8 +185,9 @@ impl Node {
                             match peer_thread.message {
                                 PeerMessage::Version(version) => {
                                     self.peer_map.set_services(peer_thread.nonce, version.services);
-                                    let response = self.handle_version(peer_thread.nonce, version).await?;
-                                    self.peer_map.send_message(peer_thread.nonce, response);
+                                    if let Some(response) = self.handle_version(peer_thread.nonce, version).await? {
+                                        self.peer_map.send_message(peer_thread.nonce, response);
+                                    }
                                     crate::debug!(format!("[{}]: version", peer_thread.nonce));
                                 }
                                 PeerMessage::Headers(headers) => {
@@ -236,6 +254,13 @@ impl Node {
                             ClientMessage::Rescan(height_opt) => {
                                 if let Some(response) = self.rescan(height_opt) {
                                     self.peer_map.broadcast(response);
+                                }
+                            },
+                            ClientMessage::ContinueSync => {
+                                if let Some(incremental) = self.incremental.as_mut() {
+                                    if self.state == NodeState::FiltersSynced {
+                                        incremental.continue_requested = true;
+                                    }
                                 }
                             },
                             ClientMessage::GetBlock(request) => {
@@ -393,7 +418,7 @@ impl Node {
                     self.headers_only_sync = false;
                     let tip = self.chain.header_chain.height();
                     self.chain.header_chain.assume_checked_to(tip);
-                    self.emit_sync_complete();
+                    self.emit_sync_update();
                 } else if self.chain.is_cf_headers_synced() {
                     self.state = NodeState::FilterHeadersSynced;
                 }
@@ -401,7 +426,7 @@ impl Node {
             NodeState::FilterHeadersSynced => {
                 if self.chain.is_filters_synced() {
                     self.state = NodeState::FiltersSynced;
-                    self.emit_sync_complete();
+                    self.emit_sync_update();
                 } else if self.filter_downloads == FilterDownloads::Paused {
                     if let Some(next_filters) = self.next_filter_request() {
                         self.peer_map.send_random(next_filters);
@@ -409,7 +434,20 @@ impl Node {
                 }
             }
             NodeState::FiltersSynced => {
-                if last_block.stale() {
+                if let Some(incremental) = self.incremental.as_mut() {
+                    if incremental.continue_requested && self.block_queue.complete() {
+                        incremental.continue_requested = false;
+                        self.chain
+                            .header_chain
+                            .retain_epoch_and(incremental.increment);
+                        incremental.target_height =
+                            self.chain.header_chain.height() + incremental.increment;
+                        self.state = NodeState::Behind;
+                        if let Some(next_headers) = self.next_stateful_message() {
+                            self.peer_map.send_random(next_headers);
+                        }
+                    }
+                } else if last_block.stale() {
                     self.dialog.send_warning(Warning::PotentialStaleTip);
                     crate::debug!("Disconnecting from remote nodes to find new connections");
                     self.peer_map.broadcast(MainThreadMessage::Disconnect);
@@ -419,7 +457,7 @@ impl Node {
         }
     }
 
-    fn emit_sync_complete(&self) {
+    fn emit_sync_update(&self) {
         let update = SyncUpdate::new(
             Checkpoint::new(
                 self.chain.header_chain.height(),
@@ -427,7 +465,11 @@ impl Node {
             ),
             self.chain.last_ten(),
         );
-        self.dialog.send_event(Event::FiltersSynced(update));
+        let event = match self.incremental {
+            Some(_) => Event::SyncProgressed(update),
+            None => Event::FiltersSynced(update),
+        };
+        self.dialog.send_event(event);
     }
 
     // When syncing headers we are only interested in one peer to start
@@ -478,13 +520,13 @@ impl Node {
         &mut self,
         nonce: PeerId,
         version_message: VersionMessage,
-    ) -> Result<MainThreadMessage, NodeError> {
+    ) -> Result<Option<MainThreadMessage>, NodeError> {
         if version_message.version < WTXID_VERSION {
             self.dialog.send_warning(Warning::ConnectionFailed(
                 ConnectionFailure::UnsupportedVersion,
             ));
             self.peer_map.ban(nonce).await;
-            return Ok(MainThreadMessage::Disconnect);
+            return Ok(Some(MainThreadMessage::Disconnect));
         }
         match self.state {
             NodeState::Behind => (),
@@ -496,7 +538,7 @@ impl Node {
                         ConnectionFailure::NoCompactFilters,
                     ));
                     self.peer_map.ban(nonce).await;
-                    return Ok(MainThreadMessage::Disconnect);
+                    return Ok(Some(MainThreadMessage::Disconnect));
                 }
             }
         }
@@ -508,7 +550,7 @@ impl Node {
         self.peer_map
             .send_message(nonce, MainThreadMessage::WtxidRelay);
         self.peer_map.send_message(nonce, MainThreadMessage::Verack);
-        if self.state != NodeState::Behind {
+        if self.state != NodeState::Behind && self.incremental.is_none() {
             self.peer_map
                 .send_message(nonce, MainThreadMessage::SendHeaders);
         }
@@ -522,13 +564,16 @@ impl Node {
         if self.peer_map.live().eq(&self.required_peers) {
             self.dialog.send_info(Info::ConnectionsMet);
         }
+        if self.incremental.is_some() && self.state != NodeState::Behind {
+            return Ok(self.next_stateful_message());
+        }
         // Even if we start the node as caught up in terms of height, we need to check for reorgs. So we can send this unconditionally.
         let next_headers = GetHeadersMessage {
             version: WTXID_VERSION,
             locator_hashes: self.chain.header_chain.locators(),
             stop_hash: BlockHash::all_zeros(),
         };
-        Ok(MainThreadMessage::GetHeaders(next_headers))
+        Ok(Some(MainThreadMessage::GetHeaders(next_headers)))
     }
 
     // We always send headers to our peers, so our next message depends on our state
@@ -537,6 +582,7 @@ impl Node {
         peer_id: PeerId,
         headers: Vec<Header>,
     ) -> Option<MainThreadMessage> {
+        let mut request_from_all_peers = false;
         let chain = &mut self.chain;
         match chain.sync_chain(headers) {
             Ok(effect) => match effect {
@@ -550,8 +596,13 @@ impl Node {
                 HeaderSyncEffect::Empty => {
                     if self.state == NodeState::Behind {
                         self.state = NodeState::HeadersSynced;
-                        self.peer_map
-                            .send_message(peer_id, MainThreadMessage::SendHeaders);
+                        if self.incremental.take().is_some() {
+                            self.peer_map.broadcast(MainThreadMessage::SendHeaders);
+                            request_from_all_peers = true;
+                        } else {
+                            self.peer_map
+                                .send_message(peer_id, MainThreadMessage::SendHeaders);
+                        }
                     }
                 }
                 HeaderSyncEffect::Reorg(reorgs) => {
@@ -570,7 +621,22 @@ impl Node {
                 return Some(MainThreadMessage::Disconnect);
             }
         }
-        self.next_stateful_message()
+        if let Some(incremental) = &self.incremental {
+            if self.state == NodeState::Behind
+                && self.chain.header_chain.height() >= incremental.target_height
+            {
+                self.state = NodeState::HeadersSynced;
+                request_from_all_peers = true;
+            }
+        }
+        let next_message = self.next_stateful_message();
+        if request_from_all_peers {
+            if let Some(next_message) = next_message {
+                self.peer_map.broadcast(next_message);
+            }
+            return None;
+        }
+        next_message
     }
 
     // Compact filter headers may result in a number of outcomes, including the need to audit filters.
@@ -700,7 +766,7 @@ impl Node {
     // changes, no tip assumption, and no `LastBlockMonitor` reset on the inv itself.
     fn handle_inventory_blocks(&mut self, blocks: Vec<BlockHash>) -> Option<MainThreadMessage> {
         // A header sync is already in progress.
-        if self.state == NodeState::Behind {
+        if self.state == NodeState::Behind || self.incremental.is_some() {
             return None;
         }
         if blocks

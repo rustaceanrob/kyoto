@@ -407,6 +407,7 @@ mod tests {
     use std::sync::Arc;
     use std::{fs::File, str::FromStr};
 
+    use bitcoin::constants::genesis_block;
     use bitcoin::hashes::sha256d;
     use bitcoin::hashes::Hash;
     use bitcoin::{
@@ -542,6 +543,117 @@ mod tests {
     fn load_scenario() -> ChainScenario {
         let file = File::open("./tests/data/chain_scenario_one.json").unwrap();
         serde_json::from_reader(&file).unwrap()
+    }
+
+    fn mine_regtest_headers(parent: Header, count: usize) -> Vec<Header> {
+        let mut headers = Vec::with_capacity(count);
+        let mut parent = parent;
+        for _ in 0..count {
+            let mut header = parent;
+            header.prev_blockhash = parent.block_hash();
+            header.time += 600;
+            header.nonce = 0;
+            while header.validate_pow(header.target()).is_err() {
+                header.nonce += 1;
+            }
+            headers.push(header);
+            parent = header;
+        }
+        headers
+    }
+
+    #[test]
+    fn pruned_chain_syncs_new_headers() {
+        let genesis = genesis_block(bitcoin::Network::Regtest).header;
+        let mut chain = new_regtest(Checkpoint::new(0, genesis.block_hash()), 1);
+        let headers = mine_regtest_headers(genesis, 2_100);
+        chain.sync_chain(headers.clone()).unwrap();
+        let filter_hash = FilterHash::from_raw_hash(sha256d::Hash::hash(&[0]));
+        let mut prev_filter_header = FilterHeader::all_zeros();
+        while !chain.is_cf_headers_synced() {
+            let request = chain.next_cf_header_message();
+            let stop_height = chain
+                .header_chain
+                .height_of_hash(request.stop_hash)
+                .unwrap();
+            let response = CFHeaders {
+                filter_type: 0,
+                stop_hash: request.stop_hash,
+                previous_filter_header: prev_filter_header,
+                filter_hashes: vec![filter_hash; (stop_height - request.start_height + 1) as usize],
+            };
+            assert_eq!(
+                chain.sync_cf_headers(1.into(), response).unwrap(),
+                CFHeaderChanges::Extended
+            );
+            prev_filter_header = chain
+                .header_chain
+                .filter_commitment(request.stop_hash)
+                .unwrap()
+                .header;
+        }
+        while !chain.is_filters_synced() {
+            let request = chain.next_filter_message();
+            let stop_height = chain
+                .header_chain
+                .height_of_hash(request.stop_hash)
+                .unwrap();
+            for height in request.start_height..=stop_height {
+                let block_hash = chain.header_chain.block_hash_at_height(height).unwrap();
+                chain
+                    .sync_filter(CFilter {
+                        filter_type: 0,
+                        block_hash,
+                        filter: vec![0],
+                    })
+                    .unwrap();
+            }
+        }
+        chain.header_chain.retain_epoch_and(0);
+        assert_eq!(chain.header_chain.header_at_height(83), None);
+        assert!(chain.header_chain.header_at_height(84).is_some());
+        assert!(chain.is_cf_headers_synced());
+        assert!(chain.is_filters_synced());
+        let pruned_filter = CFilter {
+            filter_type: 0,
+            block_hash: headers[49].block_hash(),
+            filter: vec![0],
+        };
+        assert!(matches!(
+            chain.sync_filter(pruned_filter),
+            Err(CFilterSyncError::UnknownFilterHash)
+        ));
+
+        let extension = mine_regtest_headers(headers[2_099], 1);
+        chain.sync_chain(extension.clone()).unwrap();
+        let request = chain.next_cf_header_message();
+        assert_eq!(request.start_height, 2_101);
+        assert_eq!(
+            chain
+                .request_state
+                .last_filter_header_request
+                .unwrap()
+                .expected_prev_filter_header,
+            Some(prev_filter_header)
+        );
+        let response = CFHeaders {
+            filter_type: 0,
+            stop_hash: request.stop_hash,
+            previous_filter_header: prev_filter_header,
+            filter_hashes: vec![filter_hash],
+        };
+        assert_eq!(
+            chain.sync_cf_headers(1.into(), response).unwrap(),
+            CFHeaderChanges::Extended
+        );
+        assert_eq!(chain.next_filter_message().start_height, 2_101);
+        let filter = CFilter {
+            filter_type: 0,
+            block_hash: extension[0].block_hash(),
+            filter: vec![0],
+        };
+        assert!(chain.sync_filter(filter).unwrap().was_last_in_batch);
+        assert!(chain.is_filters_synced());
     }
 
     #[test]

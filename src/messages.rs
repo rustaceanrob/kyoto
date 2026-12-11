@@ -49,6 +49,9 @@ pub enum Event {
     ChainUpdate(BlockHeaderChanges),
     /// The node is fully synced, having scanned the requested range.
     FiltersSynced(SyncUpdate),
+    /// The node has scanned an increment of the chain and is waiting on
+    /// [`Requester::continue_sync`](crate::Requester::continue_sync).
+    SyncProgressed(SyncUpdate),
     /// A compact block filter with associated height and block hash.
     IndexedFilter(IndexedFilter),
 }
@@ -90,6 +93,8 @@ pub(crate) enum ClientMessage {
     Broadcast(ClientRequest<Package, Wtxid>),
     /// Starting at the configured anchor checkpoint, re-emit all filters.
     Rescan(Option<u32>),
+    /// Download the next increment of the chain.
+    ContinueSync,
     /// Explicitly request a block from the node.
     GetBlock(ClientRequest<(BlockHash, Option<BlockType>), Result<IndexedBlock, FetchBlockError>>),
     /// Get the chain tip.

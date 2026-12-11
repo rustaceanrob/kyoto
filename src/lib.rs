@@ -405,6 +405,7 @@ struct Config {
     block_type: BlockType,
     headers_only_sync: bool,
     max_event_queue_size: usize,
+    incremental_sync: Option<u32>,
 }
 
 impl Default for Config {
@@ -420,6 +421,7 @@ impl Default for Config {
             block_type: BlockType::default(),
             headers_only_sync: Default::default(),
             max_event_queue_size: DEFAULT_EVENT_QUEUE_SIZE,
+            incremental_sync: Default::default(),
         }
     }
 }
@@ -715,7 +717,7 @@ impl EstimateMemoryExt for Event {
             Event::ChainUpdate(changes) => changes
                 .estimate_size()
                 .saturating_sub(std::mem::size_of::<BlockHeaderChanges>()),
-            Event::FiltersSynced(update) => update
+            Event::FiltersSynced(update) | Event::SyncProgressed(update) => update
                 .estimate_size()
                 .saturating_sub(std::mem::size_of::<SyncUpdate>()),
             Event::IndexedFilter(filter) => filter

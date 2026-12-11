@@ -277,6 +277,23 @@ impl Requester {
             .map_err(|_| ClientError::Send)
     }
 
+    /// Download the next increment of the chain when syncing incrementally, discarding headers
+    /// the node no longer needs. The node waits for pending block requests to complete before
+    /// resuming.
+    ///
+    /// Call this after receiving [`Event::SyncProgressed`]. Blocks must be requested before
+    /// continuing, as the node cannot fetch blocks for headers it has discarded. Calls made while
+    /// the node is not waiting on [`Event::SyncProgressed`] are ignored.
+    ///
+    /// # Errors
+    ///
+    /// If the node has stopped running.
+    pub fn continue_sync(&self) -> Result<(), ClientError> {
+        self.client_tx
+            .send(ClientMessage::ContinueSync)
+            .map_err(|_| ClientError::Send)
+    }
+
     /// Add another known peer to connect to.
     ///
     /// # Errors

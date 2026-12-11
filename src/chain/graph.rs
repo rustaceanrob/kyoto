@@ -451,6 +451,21 @@ impl BlockTree {
         }
     }
 
+    pub(crate) fn retain_epoch_and(&mut self, extra: Height) {
+        let interval = self.network.params().difficulty_adjustment_interval();
+        let Some(prune_height) = Height::from_u64_checked(interval)
+            .and_then(|interval| interval.checked_add(extra))
+            .and_then(|retain| self.active_tip.height.checked_sub(retain))
+        else {
+            return;
+        };
+        self.canonical_hashes = self.canonical_hashes.split_off(&prune_height);
+        self.headers.retain(|_, node| node.height >= prune_height);
+        self.headers.shrink_to_fit();
+        self.candidate_forks
+            .retain(|fork| fork.height >= prune_height);
+    }
+
     pub(crate) fn filter_headers_synced(&self) -> bool {
         self.iter_data()
             .all(|node| node.filter_commitment.is_some() || node.cf_header_assumed)
@@ -1040,6 +1055,73 @@ mod tests {
             AcceptHeaderChanges::Reorganization { .. }
         ));
         assert_eq!(tree.tip_hash(), fork_next.block_hash());
+    }
+
+    #[test]
+    fn test_prune_retains_difficulty_epoch() {
+        let network = Network::Bitcoin;
+        let template = genesis_block(network).header;
+        let bits = CompactTarget::from_consensus(0x1c0ffff0);
+        let mut tree = BlockTree::new(Tip::from_checkpoint(2015, template.block_hash()), network);
+        let mut time = 1_600_000_000;
+        let mut mine = |tree: &mut BlockTree, bits: CompactTarget, spacing: u32| {
+            let mut header = template;
+            header.prev_blockhash = tree.tip_hash();
+            header.bits = bits;
+            time += spacing;
+            header.time = time;
+            header
+        };
+        let mut first_epoch = Vec::new();
+        for _ in 2016..=4031 {
+            let header = mine(&mut tree, bits, 600);
+            assert!(matches!(
+                tree.accept_header(header),
+                AcceptHeaderChanges::Accepted { .. }
+            ));
+            first_epoch.push(header);
+        }
+        let retarget_bits = CompactTarget::from_header_difficulty_adjustment(
+            first_epoch[0],
+            first_epoch[2015],
+            network,
+        );
+        for _ in 4032..=4100 {
+            let header = mine(&mut tree, retarget_bits, 300);
+            assert!(matches!(
+                tree.accept_header(header),
+                AcceptHeaderChanges::Accepted { .. }
+            ));
+        }
+        tree.retain_epoch_and(50);
+        assert_eq!(tree.height(), 4100);
+        assert_eq!(tree.header_at_height(2033), None);
+        assert!(tree.header_at_height(2034).is_some());
+        assert_eq!(tree.locators().len(), LOCATOR_INDEX.len() + 1);
+        for _ in 4101..=6047 {
+            let header = mine(&mut tree, retarget_bits, 300);
+            assert!(matches!(
+                tree.accept_header(header),
+                AcceptHeaderChanges::Accepted { .. }
+            ));
+        }
+        let epoch_start = tree.header_at_height(4032).unwrap();
+        let epoch_end = tree.header_at_height(6047).unwrap();
+        let next_bits =
+            CompactTarget::from_header_difficulty_adjustment(epoch_start, epoch_end, network);
+        assert_ne!(next_bits, retarget_bits);
+        let stale = mine(&mut tree, retarget_bits, 300);
+        assert!(matches!(
+            tree.accept_header(stale),
+            AcceptHeaderChanges::Rejected(HeaderRejection::InvalidPow { .. })
+        ));
+        let mut valid = stale;
+        valid.bits = next_bits;
+        assert!(matches!(
+            tree.accept_header(valid),
+            AcceptHeaderChanges::Accepted { .. }
+        ));
+        assert_eq!(tree.height(), 6048);
     }
 
     #[test]
